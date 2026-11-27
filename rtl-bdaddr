@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""rtl-bdaddr: give a Realtek Bluetooth chip a different address on Linux.
+
+Works by installing a patched copy of rtl_bt/<chip>_config.bin into
+/usr/lib/firmware/updates/rtl_bt/. btrtl uploads that config into the chip's
+RAM together with the firmware on every boot. Nothing is written to the chip's
+eFuse/OTP and the stock firmware files are never modified.
+
+Config format (drivers/bluetooth/btrtl.h):
+    struct rtl_vendor_config       { __le32 signature; __le16 total_len; entries[] }
+    struct rtl_vendor_config_entry { __le16 offset; u8 len; u8 data[len] }
+"""
+
+import argparse
+import datetime
+import json
+import lzma
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+FW_DIR = "/usr/lib/firmware"
+OVERRIDE_DIR = os.path.join(FW_DIR, "updates", "rtl_bt")
+STATE_DIR = "/var/lib/rtl-bdaddr"
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+BACKUP_DIR = os.path.join(STATE_DIR, "backups")
+
+SIGNATURE = 0x8723AB55
+HEADER = struct.Struct("<IH")
+ENTRY_HEADER = struct.Struct("<HB")
+
+# Address offset inside the vendor config, per chip generation, as used by
+# Realtek's out-of-tree driver. Only a starting point: verify on real hardware.
+BDADDR_OFFSETS = {
+    "rtl8723a": 0x3C, "rtl8723b": 0x3C, "rtl8821a": 0x3C, "rtl8761a": 0x3C,
+    "rtl8822b": 0x44, "rtl8821c": 0x44, "rtl8723d": 0x44,
+}
+# Try these in order if the default offset doesn't take effect.
+CANDIDATE_OFFSETS = [0x44, 0x3C, 0x30]
+
+ADDR_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+
+
+class ConfigError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- config format
+
+def parse_config(data):
+    """Strictly parse a vendor config. Returns a list of (offset, bytes)."""
+    if len(data) < HEADER.size:
+        raise ConfigError(f"file too short ({len(data)} bytes)")
+    sig, total_len = HEADER.unpack_from(data)
+    if sig != SIGNATURE:
+        raise ConfigError(f"bad signature 0x{sig:08x} (expected 0x{SIGNATURE:08x})")
+    if total_len != len(data) - HEADER.size:
+        raise ConfigError(f"total_len {total_len} does not match payload size "
+                          f"{len(data) - HEADER.size}")
+    entries = []
+    pos = HEADER.size
+    while pos < len(data):
+        if pos + ENTRY_HEADER.size > len(data):
+            raise ConfigError(f"truncated entry header at byte {pos}")
+        off, ln = ENTRY_HEADER.unpack_from(data, pos)
+        pos += ENTRY_HEADER.size
+        if ln == 0:
+            raise ConfigError(f"zero-length entry at offset 0x{off:04x}")
+        if pos + ln > len(data):
+            raise ConfigError(f"entry at 0x{off:04x} overruns file")
+        entries.append((off, bytes(data[pos:pos + ln])))
+        pos += ln
+    check_overlaps(entries)
+    return entries
+
+
+def check_overlaps(entries):
+    spans = sorted((off, off + len(d)) for off, d in entries)
+    for (a0, a1), (b0, b1) in zip(spans, spans[1:]):
+        if b0 < a1:
+            raise ConfigError(f"entries overlap: 0x{a0:04x}-0x{a1 - 1:04x} "
+                              f"and 0x{b0:04x}-0x{b1 - 1:04x}")
+
+
+def build_config(entries):
+    payload = b"".join(ENTRY_HEADER.pack(off, len(d)) + d for off, d in entries)
+    if len(payload) > 0xFFFF:
+        raise ConfigError("config too large")
+    return HEADER.pack(SIGNATURE, len(payload)) + payload
+
+
+def patch_address(stock_entries, offset, addr_bytes):
+    """Return stock entries with the address entry added (or replaced)."""
+    out = [(o, d) for o, d in stock_entries if o != offset]
+    end = offset + len(addr_bytes)
+    for o, d in out:
+        if o < end and offset < o + len(d):
+            raise ConfigError(f"address at 0x{offset:04x} would overlap stock "
+                              f"entry 0x{o:04x} (len {len(d)}); pick another offset")
+    out.append((offset, addr_bytes))
+    return out
+
+
+# ---------------------------------------------------------------- addresses
+
+def parse_addr(text):
+    if not ADDR_RE.match(text):
+        raise argparse.ArgumentTypeError(f"not a Bluetooth address: {text!r}")
+    b = bytes.fromhex(text.replace(":", ""))
+    if b in (b"\x00" * 6, b"\xff" * 6):
+        raise argparse.ArgumentTypeError("all-zero/all-FF address is not allowed")
+    return text.upper()
+
+
+def addr_to_bytes(addr, msb_first):
+    b = bytes.fromhex(addr.replace(":", ""))      # MSB first, as written
+    return b if msb_first else b[::-1]          # chip expects LSB first
+
+
+def derive_fake(real):
+    """Flip the locally-administered bit of the first octet.
+
+    Deterministic, clearly derived from the real address, and can't collide
+    with any vendor-assigned (globally unique) address.
+    """
+    b = bytearray(bytes.fromhex(real.replace(":", "")))
+    b[0] ^= 0x02
+    return ":".join(f"{x:02X}" for x in b)
+
+
+def fmt_bytes(b):
+    return " ".join(f"{x:02x}" for x in b)
+
+
+# ---------------------------------------------------------------- system info
+
+def detect_chip():
+    """Return the config basename btrtl loaded this boot, e.g. 'rtl8821c'."""
+    try:
+        log = subprocess.run(["journalctl", "-k", "-b", "--no-pager", "-o", "cat"],
+                             capture_output=True, text=True, check=False).stdout
+    except FileNotFoundError:
+        return None
+    found = re.findall(r"RTL: loading rtl_bt/(\S+)_config\.bin", log)
+    if found:
+        return found[-1]
+    found = re.findall(r"RTL: loading rtl_bt/(\S+)_fw\.bin", log)
+    return found[-1] if found else None
+
+
+def current_address():
+    try:
+        out = subprocess.run(["bluetoothctl", "list"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"Controller ((?:[0-9A-F]{2}:){5}[0-9A-F]{2})", out)
+    return m.group(1) if m else None
+
+
+def config_name(chip):
+    return f"{chip}_config.bin"
+
+
+def override_path(chip):
+    return os.path.join(OVERRIDE_DIR, config_name(chip))
+
+
+def read_stock(chip):
+    """Read the stock (possibly compressed) config, never the override."""
+    base = os.path.join(FW_DIR, "rtl_bt", config_name(chip))
+    if os.path.exists(base):
+        with open(base, "rb") as f:
+            return base, f.read()
+    if os.path.exists(base + ".zst"):
+        with open(base + ".zst", "rb") as f:
+            raw = f.read()
+        try:
+            from compression import zstd
+            return base + ".zst", zstd.decompress(raw)
+        except ImportError:
+            out = subprocess.run(["zstd", "-dc"], input=raw, capture_output=True,
+                                 check=True)
+            return base + ".zst", out.stdout
+    if os.path.exists(base + ".xz"):
+        with open(base + ".xz", "rb") as f:
+            return base + ".xz", lzma.decompress(f.read())
+    raise ConfigError(f"no stock config found at {base}[.zst|.xz]")
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+def backup(path, tag):
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dst = os.path.join(BACKUP_DIR, f"{stamp}-{tag}-{os.path.basename(path)}")
+    shutil.copy2(path, dst)
+    return dst
+
+
+def require_root(what):
+    if os.geteuid() != 0:
+        sys.exit(f"error: '{what}' writes to {OVERRIDE_DIR}; run it with sudo")
+
+
+def resolve_chip(args):
+    chip = args.chip or load_state().get("chip") or detect_chip()
+    if not chip:
+        sys.exit("error: couldn't detect the Realtek chip from the kernel log; "
+                 "pass --chip (e.g. --chip rtl8821c)")
+    if not re.fullmatch(r"rtl[0-9a-z]+", chip):
+        sys.exit(f"error: suspicious chip name {chip!r}")
+    return chip
+
+
+# ---------------------------------------------------------------- commands
+
+def print_entries(entries, highlight=None):
+    for off, d in entries:
+        mark = "  <- address" if off == highlight else ""
+        print(f"  0x{off:04x}  len {len(d):3d}  {fmt_bytes(d)}{mark}")
+
+
+def cmd_status(args):
+    chip = resolve_chip(args)
+    state = load_state()
+    cur = current_address()
+    ov = override_path(chip)
+    print(f"chip:            {chip}")
+    print(f"current address: {cur or 'unknown (is bluetooth running?)'}")
+    real = state.get("real_address")
+    if not real and not os.path.exists(ov) and cur:
+        real = cur
+    print(f"real address:    {real or 'unknown'}")
+    if os.path.exists(ov):
+        with open(ov, "rb") as f:
+            data = f.read()
+        try:
+            entries = parse_config(data)
+            off = state.get("offset")
+            addr = dict(entries).get(off) if off is not None else None
+            print(f"override:        installed at {ov}")
+            if addr is not None:
+                order = "MSB first" if state.get("msb_first") else "LSB first"
+                print(f"                 address entry 0x{off:04x} = {fmt_bytes(addr)} ({order})")
+                want = state.get("address")
+                if want and cur:
+                    print(f"                 configured {want} -> "
+                          + ("ACTIVE" if cur == want else
+                             "NOT active (needs a full shutdown, or wrong offset/order)"))
+        except ConfigError as e:
+            print(f"override:        INSTALLED BUT INVALID: {e}  (run 'revert')")
+    else:
+        print("override:        not installed (stock config in use)")
+
+
+def cmd_dump(args):
+    if args.file:
+        path = args.file
+        with open(path, "rb") as f:
+            data = f.read()
+    elif args.override:
+        path = override_path(resolve_chip(args))
+        with open(path, "rb") as f:
+            data = f.read()
+    else:
+        path, data = read_stock(resolve_chip(args))
+    entries = parse_config(data)
+    print(f"{path}: {len(data)} bytes, {len(entries)} entries")
+    print_entries(entries, load_state().get("offset") if args.override else None)
+    for cand in CANDIDATE_OFFSETS:
+        d = dict(entries).get(cand)
+        if d is not None and len(d) == 6:
+            print(f"note: 6-byte entry at 0x{cand:04x} looks like an address: "
+                  f"{':'.join(f'{x:02X}' for x in d[::-1])} (if LSB first)")
+
+
+def cmd_apply(args):
+    chip = resolve_chip(args)
+    state = load_state()
+    if args.offset is not None:
+        offset = args.offset
+    elif chip in BDADDR_OFFSETS:
+        offset = BDADDR_OFFSETS[chip]
+    else:
+        sys.exit(f"error: no known address offset for {chip}; pass --offset")
+
+    real = state.get("real_address")
+    if not real:
+        if os.path.exists(override_path(chip)):
+            sys.exit("error: an override is installed but the real address isn't "
+                     "recorded; run 'revert', reboot, then apply again")
+        real = current_address()
+        if not real:
+            sys.exit("error: couldn't read the current address (bluetoothctl list)")
+    addr = args.address or derive_fake(real)
+    if addr == real:
+        sys.exit("error: that's the real address; nothing to do")
+
+    stock_path, stock = read_stock(chip)
+    stock_entries = parse_config(stock)
+    addr_bytes = addr_to_bytes(addr, args.msb_first)
+    new_entries = patch_address(stock_entries, offset, addr_bytes)
+    new = build_config(new_entries)
+
+    # Re-validate what we're about to write: parses cleanly, every stock entry
+    # (other than one at our offset) is preserved, and the address is there.
+    check = dict(parse_config(new))
+    for o, d in stock_entries:
+        if o != offset and check.get(o) != d:
+            raise ConfigError(f"internal error: stock entry 0x{o:04x} changed")
+    if check.get(offset) != addr_bytes:
+        raise ConfigError("internal error: address entry missing")
+
+    print(f"chip:     {chip}  (stock: {stock_path})")
+    print(f"real:     {real}")
+    print(f"new:      {addr}  at offset 0x{offset:04x}, "
+          f"{'MSB' if args.msb_first else 'LSB'} first")
+    print("entries:")
+    print_entries(new_entries, offset)
+    print(f"bytes:    {new.hex()}")
+
+    if args.dry_run:
+        print("dry run: nothing written")
+        return
+    require_root("apply")
+
+    dst = override_path(chip)
+    os.makedirs(OVERRIDE_DIR, exist_ok=True)
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stock_copy = os.path.join(BACKUP_DIR, f"stock-{config_name(chip)}")
+    if not os.path.exists(stock_copy):
+        with open(stock_copy, "wb") as f:
+            f.write(stock)
+        print(f"saved stock config copy to {stock_copy}")
+    if os.path.exists(dst):
+        print(f"backed up previous override to {backup(dst, 'override')}")
+
+    fd, tmp = tempfile.mkstemp(dir=OVERRIDE_DIR, prefix=".rtl-bdaddr-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        with open(tmp, "rb") as f:
+            if f.read() != new:
+                raise ConfigError("written file doesn't match; aborting")
+        os.replace(tmp, dst)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+    state.update(chip=chip, real_address=real, address=addr, offset=offset,
+                 msb_first=args.msb_first, override=dst)
+    save_state(state)
+    print(f"installed {dst}")
+    print("now do a FULL shutdown (not a restart), power on, boot Linux, and run "
+          "'rtl-bdaddr status'")
+
+
+def cmd_revert(args):
+    require_root("revert")
+    chip = resolve_chip(args)
+    dst = override_path(chip)
+    if os.path.exists(dst):
+        print(f"backed up override to {backup(dst, 'reverted')}")
+        os.unlink(dst)
+        print(f"removed {dst}")
+    else:
+        print(f"no override at {dst}")
+    state = load_state()
+    for k in ("address", "offset", "msb_first", "override"):
+        state.pop(k, None)
+    if state:
+        save_state(state)
+    print("stock config will be used after a FULL shutdown and power on")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--chip", help="config base name, e.g. rtl8821c (default: autodetect)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="show chip, addresses and override state")
+
+    d = sub.add_parser("dump", help="list config entries (stock by default)")
+    g = d.add_mutually_exclusive_group()
+    g.add_argument("--override", action="store_true", help="dump the installed override")
+    g.add_argument("--file", help="dump an arbitrary (uncompressed) config file")
+
+    a = sub.add_parser("apply", help="install a config override with a new address")
+    a.add_argument("address", nargs="?", type=parse_addr,
+                   help="AA:BB:CC:DD:EE:FF (default: derived from the real address)")
+    a.add_argument("--offset", type=lambda s: int(s, 0),
+                   help="config offset for the address, e.g. 0x44")
+    a.add_argument("--msb-first", action="store_true",
+                   help="store the address bytes as written instead of reversed")
+    a.add_argument("-n", "--dry-run", action="store_true",
+                   help="show the result without installing it")
+
+    sub.add_parser("revert", help="remove the override (stock config again)")
+
+    args = p.parse_args()
+    try:
+        {"status": cmd_status, "dump": cmd_dump, "apply": cmd_apply,
+         "revert": cmd_revert}[args.cmd](args)
+    except ConfigError as e:
+        sys.exit(f"error: {e}")
+
+
+if __name__ == "__main__":
+    main()
